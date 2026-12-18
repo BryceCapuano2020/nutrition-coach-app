@@ -1,0 +1,99 @@
+OBSERVABILITY PROXY — WRANGLER CHEATSHEET
+==========================================
+
+Worker URL:  https://your-worker.example.workers.dev
+D1 Database: nutrition-proxy-db
+Dashboard:   https://your-worker.example.workers.dev/dashboard?key=<DASHBOARD_KEY>
+
+
+WRANGLER AUTH
+-------------
+cd proxy
+
+# Preferred for local operator use: browser OAuth
+unset CLOUDFLARE_API_TOKEN
+wrangler login
+
+# If deploy starts failing with auth errors after a token was exported,
+# unset it again before running Wrangler commands.
+
+
+DEPLOY / REDEPLOY
+-----------------
+cd proxy
+HOME=/tmp wrangler deploy
+
+
+BOOTSTRAP REMOTE D1 SCHEMA
+--------------------------
+cd proxy
+HOME=/tmp wrangler d1 execute nutrition-proxy-db --remote --file schema.sql
+
+
+MANAGE WORKER SECRETS
+---------------------
+cd proxy
+
+# Required for chat proxying to OpenRouter
+wrangler secret put OPENROUTER_API_KEY
+
+# Required for USDA proxy lookups
+wrangler secret put USDA_API_KEY
+
+# Optional but used by the dashboard
+wrangler secret put DASHBOARD_KEY
+
+
+REGISTER / VERIFY AN INSTALL
+----------------------------
+cd proxy
+
+# Insert a normal registration row directly into remote D1
+HOME=/tmp wrangler d1 execute nutrition-proxy-db --remote --command "INSERT OR REPLACE INTO install_registrations (install_id, invite_code, tester_label, registered_at, last_seen_at) VALUES ('<INSTALL_ID>', 'manual', '<LABEL>', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+
+# Verify a registration row exists
+HOME=/tmp wrangler d1 execute nutrition-proxy-db --remote --command "SELECT install_id, tester_label, registered_at FROM install_registrations WHERE install_id = '<INSTALL_ID>'"
+
+# Verify the deployed worker sees that install as registered
+curl -i -H "X-User-ID: <INSTALL_ID>" https://your-worker.example.workers.dev/api/v1/register
+
+
+VIEW LIVE LOGS (real-time)
+--------------------------
+wrangler tail nutrition-proxy
+
+
+QUERY THE DATABASE
+------------------
+# All recent requests
+HOME=/tmp wrangler d1 execute nutrition-proxy-db --remote --command "SELECT * FROM request_logs ORDER BY id DESC LIMIT 20"
+
+# Per-user summary
+HOME=/tmp wrangler d1 execute nutrition-proxy-db --remote --command "SELECT install_id, COUNT(*) reqs, SUM(COALESCE(input_tok, 0) + COALESCE(output_tok, 0)) total_tokens FROM request_logs GROUP BY install_id"
+
+# Recent errors only
+HOME=/tmp wrangler d1 execute nutrition-proxy-db --remote --command "SELECT install_id, ts, status, error_msg FROM request_logs WHERE status != 200 ORDER BY ts DESC LIMIT 20"
+
+# Row count
+HOME=/tmp wrangler d1 execute nutrition-proxy-db --remote --command "SELECT COUNT(*) FROM request_logs"
+
+
+UPDATE THE DASHBOARD SECRET
+----------------------------
+cd proxy
+wrangler secret put DASHBOARD_KEY
+
+
+REVERT TO DIRECT OPENROUTER (production)
+-----------------------------------------
+In LLMService.swift, change openRouterURL back to:
+  https://openrouter.ai/api/v1/chat/completions
+
+
+NOTES
+-----
+- Message content is never stored — only install_id, timestamps, token counts, status, tool names.
+- Each device gets a random UUID stored in UserDefaults (Config.userID).
+- The X-User-ID header is harmless to leave in even after reverting the URL.
+- If Diagnostics says "Connected" but chat still returns unauthorized, check the worker's OPENROUTER_API_KEY secret first.
+- If Diagnostics says "Unavailable" with "Not found", the deployed worker is likely stale and needs `HOME=/tmp wrangler deploy`.

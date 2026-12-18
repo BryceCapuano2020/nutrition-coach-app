@@ -1,0 +1,9 @@
+Tester-ready beta follow-ups intentionally deferred from this hardening pass:
+
+1. Split `ChatViewModel.swift` into smaller state/coordinator units.
+2. Break up `TodayView.swift` and `NewLogSheet` into focused subviews and move more DB mutations off the main thread.
+3. Introduce a repository or actor layer for GRDB and file I/O instead of mixing persistence directly into views and view models.
+4. Add stronger offline/retry behavior for backend registration, coach sends, USDA proxy failures, and notification-triggered summaries.
+5. Add richer proxy/productization work beyond invite codes: admin invite management, revocation, rotation, and stronger abuse controls.
+6. Add deeper UI and integration coverage for onboarding, notifications, diagnostics, and day-aware goals.
+7. Reduce remaining debug-only `[DB] WARNING` console noise during tests by auditing the remaining synchronous test-only DB access patterns.

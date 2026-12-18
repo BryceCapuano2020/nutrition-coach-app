@@ -1,0 +1,204 @@
+NUTRITION LOOKUP PIPELINE
+=========================
+
+This document describes how the app resolves macros for a food item — from cache
+hit all the way through to LLM estimation. Understanding this pipeline is essential
+for debugging bad values, unexpected API costs, or slow lookups.
+
+
+ENTRY POINTS
+------------
+
+There are two ways macros get resolved:
+
+1. Coach tool call (log_food) — the most common path.
+   ChatViewModel.doLog() is called with the parsed tool args. If the coach embedded
+   macros directly in the tool call (e.g. it read a nutrition label or knows a branded
+   product exactly), those are used immediately and NutritionService is never called.
+   Source tag = "label".
+
+   If no embedded macros, ChatViewModel calls NutritionService.getNutrition() with
+   (foodName, qty, unit) extracted from the tool call.
+
+2. Barcode scan — ChatViewModel.logBarcodeItem() calls
+   OpenFoodFactsService.lookupBarcode() directly. This bypasses the full pipeline
+   and goes straight to OFF by UPC/EAN. On success the result is saved to cache.
+
+
+THE PIPELINE (NutritionService.getNutrition)
+--------------------------------------------
+
+Called with: food (String), qty (Double), unit (String)
+Returns: (NutritionDict, source: String)
+
+NutritionDict keys: calories, protein_g, carbs_g, fat_g, fiber_g, sodium_mg, caffeine_mg
+
+
+--- TIER 0: Label / Coach-Embedded (pre-pipeline) ---
+
+The coach can embed macros directly in the log_food tool call. ChatViewModel checks
+for these fields before calling NutritionService. If present and non-zero, they are
+used as-is with source = "label". NutritionService is never invoked.
+
+Use case: user pastes a nutrition label, coach reads a known branded product,
+or user manually specifies macros in their message.
+
+
+--- TIER 1: NutritionCache (SQLite) ---
+
+Three lookups are attempted before any network call:
+
+  1a. Exact match: (foodName, quantity, unit) — unique key in the nutritionCache table.
+      If found, return immediately. Zero cost. Zero latency.
+
+  1b. Proportional scale: (foodName, unit) at any quantity.
+      If the same food+unit exists at a different quantity, scale all macros
+      proportionally (scale = requested_qty / cached_qty). The scaled result is
+      written back to cache under the new (food, qty, unit) key so future exact
+      lookups hit immediately.
+
+      Example: "chicken breast" at 6oz is cached. User logs 4oz.
+      scale = 4 / 6 = 0.667. All macros multiplied by 0.667. Saved at 4oz.
+
+  1c. Cross-unit scale: (foodName) at any unit.
+      If the same food exists in the cache under a different weight-compatible unit
+      (e.g. cached in oz, requested in g), both quantities are converted to grams
+      and macros are scaled by the gram ratio.
+
+      Example: "chicken breast" cached at 4oz (= 113.4g). User logs 150g.
+      scale = 150 / 113.4 = 1.323. All macros multiplied by 1.323.
+
+      Only applies to weight/volume units with known gram conversions (g, kg, oz,
+      lb, ml, fl oz, tbsp, tsp). Count units like "slice" or "piece" are excluded.
+
+The cache is populated by every successful USDA, OFF, or LLM lookup (see below).
+It is the primary cost control mechanism — repeat foods cost nothing after the
+first lookup.
+
+Cache table schema: id, foodName (lowercased), quantity, unit (lowercased),
+calories, proteinG, carbsG, fatG, alcoholG, fiberG, sodiumMg, caffeineMg,
+source, createdAt. Unique constraint on (foodName, quantity, unit).
+
+
+--- TIER 2: USDA FoodData Central ---
+
+Best coverage for whole foods, produce, and common ingredients. Uses the
+/fdc/v1/foods/search endpoint.
+
+Request:
+- Query: food name (as-is)
+- Page size: 50 results
+- Data types: SR Legacy, Foundation, Survey (FNDDS)
+- API key: from Config (DEMO_KEY = ~30 req/hr limit)
+
+Unit handling:
+- USDAService maintains a unitGrams lookup (g, oz, lb, cup, tbsp, tsp, etc.)
+- Cup overrides exist for foods where 240g/cup is wrong. ~70 entries covering
+  grains (rice=186g, oats=81g), nuts (almonds=143g, walnuts=117g), leafy greens
+  (spinach=30g, kale=67g, arugula=20g), legumes (chickpeas=164g, quinoa=185g),
+  nut butters (258g), dairy variants, fruits, vegetables, protein powder (120g),
+  and more.
+- If the unit is not in the lookup (e.g. "whole pizza", "large fry"), USDA
+  returns nil and the pipeline falls through to OFF.
+
+Scoring (USDAService.score()):
+Each candidate result is scored on:
+  +12.0  Word coverage — fraction of query words found in description
+  +6.0   Primary name coverage — query words in the part before first comma
+  -0.5   Per extra word in primary name not in query (penalizes over-specific)
+  -4.0   Raw/dry/uncooked terms (unless query asked for raw)
+  +2.0   Cooked/prepared/roasted terms
+  -8.0   Junk terms: babyfood, imitation, substitute, infant formula
+  -4.0   Irrelevant parts: yolk, shell, powder, extract (unless in query)
+  +1.0   Foundation data type
+  +0.5   SR Legacy data type
+
+Confident vs. uncertain:
+- If top score >= 10.0 AND gap to second place >= 3.0 → confident, use top result
+- Otherwise → uncertain, ask LLM to pick from top 5 candidates
+  (LLMService.pickUSDAMatch — sub-model call, returns 1-5 index)
+  If LLM pick fails, fall back to top heuristic result anyway.
+
+On success: scale per-100g values by (qty * gramsPerUnit) / 100. Save to cache.
+Source tag = "usda".
+
+
+--- TIER 3: OpenFoodFacts ---
+
+Packaged goods fallback. Uses the /cgi/search.pl endpoint with a 5-second timeout.
+
+Narrower unit support than USDA — only weight/volume units where per-100g data
+is meaningful (g, kg, oz, lb, ml, can, bottle). Count units like "slice", "cup",
+"serving" are not supported here.
+
+Request:
+- search_terms: food name
+- page_size: 3
+- fields: product_name, nutriments
+
+Matching: iterates the 3 results, accepts the first product whose product_name
+contains at least one word from the query. No scoring — first match wins.
+
+On success: scale per-100g values by (qty * gramsPerUnit) / 100. Save to cache.
+Source tag = "openfoodfacts".
+
+OFF is also used directly for barcode scans (lookupBarcode) — this is a separate
+code path that never goes through the scoring logic.
+
+
+--- TIER 4: LLM Estimate ---
+
+Last resort. Calls LLMService.estimateNutrition() using the sub-model (cheaper,
+faster). The prompt uses calibrated anchor examples to reduce hallucination and
+improve accuracy on common foods.
+
+Used only when USDA and OFF both fail (e.g. obscure food name, unsupported unit,
+network error on both services).
+
+On success: save to cache. Source tag = "llm_estimate".
+
+Note: LLM estimates for complex restaurant dishes, ethnic foods, or vague
+descriptions are less reliable than database lookups. The "source" field on
+FoodLog tells you which tier resolved the macros.
+
+
+--- FALLBACK: Zeros ---
+
+If all four tiers fail, return all zeros. Source tag = "error". This should be
+rare in practice — the LLM estimate almost always returns something.
+
+
+VALIDATION
+----------
+
+For meals with 2+ ingredients, ChatViewModel calls LLMService.validateNutrition()
+after all items are fetched. This cross-checks USDA/OFF results for:
+- Raw vs. cooked mismatches (e.g. USDA returned raw chicken macros for cooked)
+- Wrong food matches (e.g. "turkey" matched turkey baby food)
+- Scaling errors
+
+Items with source="label" (coach-embedded macros) are always marked ok=true by
+the validator — it will not override macros that came from a verified nutrition
+label.
+
+If validation flags an item, the corrected macros replace the original values
+before saving to the database. Source tag becomes e.g. "usda+validated".
+
+
+DEBUGGING
+---------
+
+The source field on each FoodLog tells you which tier resolved it:
+  "label"          — coach-embedded macros (most accurate)
+  "cache"          — hit NutritionCache (exact or scaled)
+  "usda"           — USDA database
+  "openfoodfacts"  — OpenFoodFacts database
+  "llm_estimate"   — LLM fallback (least reliable)
+  "composite"      — parent entry for multi-ingredient meal
+  "manual"         — user manually entered via Edit Entry screen
+  "error"          — all tiers failed, zeros logged
+
+Console logs are printed at each tier:
+  [USDA] confident 'chicken breast' → 'Chicken, broilers...' (score: 14.2)
+  [USDA] uncertain 'pad thai' (top: 7.1, gap: 1.2) — asking LLM
+  [USDA] unknown unit 'large fry' for 'french fries' — skipping
